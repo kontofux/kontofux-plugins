@@ -1,0 +1,28 @@
+{
+    "id" : "io.github.kontofux.Kontofux.Plugin.OpenBankingIo",
+    "runtime" : "io.github.kontofux.Kontofux",
+    "runtime-version" : "stable",
+    "sdk" : "org.gnome.Sdk//50",
+    "build-extension" : true,
+    "separate-locales" : false,
+    "appstream-compose" : false,
+    "build-options" : {
+        "prefix" : "/app/plugins/OpenBankingIo"
+    },
+    "modules" : [
+        {
+            "name" : "open-banking-io",
+            "buildsystem" : "simple",
+            "build-commands" : [
+                "install -Dm644 open-banking-io-0.1.0.kfxplugin ${FLATPAK_DEST}/open-banking-io-0.1.0.kfxplugin"
+            ],
+            "sources" : [
+                {
+                    "type" : "file",
+                    "url" : "https://github.com/kontofux/kontofux-plugins/releases/download/open-banking-io-v0.1.0/open-banking-io-0.1.0.kfxplugin",
+                    "sha256" : "SHA256-OF-THE-PUBLISHED-BUNDLE"
+                }
+            ]
+        }
+    ]
+}

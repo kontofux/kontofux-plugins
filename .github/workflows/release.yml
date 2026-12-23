@@ -1,0 +1,368 @@
+# A tag `<id>-v<version>` (e.g. `open-banking-io-v0.1.0`) makes a draft
+# GitHub Release of that plugin's signed bundle. Kontofux's
+# docs/releasing.md ("The plugin signing key") describes the key and the
+# environment; README.md here the procedure. Jobs:
+#
+#   preflight  the tag against the plugin's manifest (id and version), and
+#              the tagged commit on main
+#   checks     the CI checks (ci.yml) with the RustSec advisories
+#   build      no secret: the component, its hash in the manifest, and
+#              Kontofux's plugin runner (kontofux-plugin-dev) to pack it
+#   sign       environment `plugin-signing` (the maintainer approves it):
+#              signs the manifest with the project's key and checks the
+#              signature; builds and runs nothing of the plugin
+#   package    no secret: packs and checks the bundle
+#   publish    SHA256SUMS, build-provenance attestations, the draft release
+#
+# A maintainer reviews the draft and publishes it by hand.
+name: Release
+
+on:
+  push:
+    tags: ["*-v*"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Same as in ci.yml.
+  RUST_TOOLCHAIN: "1.95.0"
+  KONTOFUX_TAG: "v0.0.8"
+
+jobs:
+  preflight:
+    name: Tag and manifest
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      id: ${{ steps.tag.outputs.id }}
+      version: ${{ steps.tag.outputs.version }}
+      crate: ${{ steps.tag.outputs.crate }}
+    steps:
+      # All history, so that the tagged commit can be checked against main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Only what was merged into main is released: a tag on a commit of
+      # another branch (not reviewed through a pull request) is refused.
+      - name: Check that the tagged commit is on main
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+            echo "::error::The tagged commit $GITHUB_SHA is not on main"
+            exit 1
+          }
+
+      # The tag names a plugin directory whose manifest has that id and
+      # version; the bundle's file name and the signature's trusted comment
+      # come from it.
+      - name: Check the tag against the manifest
+        id: tag
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^([a-z][a-z0-9-]{0,23})-v((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))$ ]] || {
+            echo "::error::The tag $GITHUB_REF_NAME is not <id>-v<major>.<minor>.<patch>"
+            exit 1
+          }
+          id="${BASH_REMATCH[1]}"
+          version="${BASH_REMATCH[2]}"
+          manifest="$id/manifest.toml"
+          [ -f "$manifest" ] || { echo "::error::No plugin $id ($manifest)"; exit 1; }
+          grep -qx "id = \"$id\"" "$manifest" || { echo "::error::$manifest is not the plugin $id"; exit 1; }
+          grep -qx "version = \"$version\"" "$manifest" || { echo "::error::$manifest is not version $version"; exit 1; }
+          crate="$(sed -n 's/^name = "\(kontofux-plugin-[a-z0-9-]*\)"$/\1/p' "$id/Cargo.toml" | head -n 1)"
+          [ -n "$crate" ] || { echo "::error::$id/Cargo.toml names no kontofux-plugin-… crate"; exit 1; }
+          {
+            echo "id=$id"
+            echo "version=$version"
+            echo "crate=$crate"
+          } >> "$GITHUB_OUTPUT"
+
+  checks:
+    name: Checks
+    needs: preflight
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository]
+    with:
+      advisories: true
+
+  build:
+    name: Build
+    needs: [preflight, checks]
+    runs-on: ubuntu-latest
+    # As in ci.yml. MAINTAINER: raise it together with ci.yml's.
+    container: debian@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 # trixie
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      ID: ${{ needs.preflight.outputs.id }}
+      CRATE: ${{ needs.preflight.outputs.crate }}
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config python3
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: plugins
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: kontofux/kontofux
+          ref: ${{ env.KONTOFUX_TAG }}
+          path: kontofux
+          persist-credentials: false
+
+      # The runner builds in Kontofux's workspace, which needs the
+      # kontofux-fints library next to it, at the commit that release pins.
+      - name: Check out kontofux-fints
+        run: kontofux/build-aux/fetch-kontofux-fints.sh
+
+      - name: Install Rust
+        run: |
+          kontofux/build-aux/ci/install-rust.sh "$RUST_TOOLCHAIN"
+          "$HOME/.cargo/bin/rustup" target add wasm32-wasip2
+
+      - name: Build the runner
+        working-directory: kontofux
+        run: cargo build -p kontofux-plugin-dev --locked
+
+      - name: Build the component
+        working-directory: plugins
+        run: cargo build --release --target wasm32-wasip2 -p "$CRATE" --locked
+
+      # The manifest with the component's SHA-256 as its `code`, exactly
+      # the bytes that are signed and packed. `manifest` also refuses one
+      # whose `api` isn't the world the component is built for.
+      - name: Set the code's hash
+        run: |
+          mkdir -p "$RUNNER_TEMP/unsigned"
+          wasm="plugins/target/wasm32-wasip2/release/${CRATE//-/_}.wasm"
+          cp -- "$wasm" "$RUNNER_TEMP/unsigned/plugin.wasm"
+          kontofux/target/debug/kontofux-plugin-dev manifest "plugins/$ID/manifest.toml" "$wasm" \
+            > "$RUNNER_TEMP/unsigned/manifest.toml"
+          cp -- kontofux/target/debug/kontofux-plugin-dev "$RUNNER_TEMP/kontofux-plugin-dev"
+
+      # What the signing job will sign and the bundle will carry, for the
+      # maintainer to compare before approving it.
+      - name: Summary
+        run: |
+          {
+            echo "### $ID: what will be signed"
+            echo '```'
+            (cd "$RUNNER_TEMP/unsigned" && sha256sum manifest.toml plugin.wasm)
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          (cd "$RUNNER_TEMP/unsigned" && sha256sum manifest.toml plugin.wasm)
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned
+          path: ${{ runner.temp }}/unsigned/
+          if-no-files-found: error
+          # Until the signing job, after the maintainer's approval.
+          retention-days: 7
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runner
+          path: ${{ runner.temp }}/kontofux-plugin-dev
+          if-no-files-found: error
+          retention-days: 7
+
+  # The only job with the key, after a maintainer approved the environment
+  # `plugin-signing`, which admits only the plugins' release tags. It signs
+  # the manifest the build job made and checks the signature with the
+  # committed public key; it runs nothing of the plugin, the runner or the
+  # build. The key reaches nothing but minisign: written without echo or
+  # command line, 0600, in a directory of its own, removed afterwards; the
+  # password goes to minisign's standard input.
+  sign:
+    name: Sign
+    needs: [preflight, build]
+    runs-on: ubuntu-latest
+    environment: plugin-signing
+    container: debian@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 # trixie
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      ID: ${{ needs.preflight.outputs.id }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+    steps:
+      - name: Install minisign
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends minisign
+          minisign -v
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: keys
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned
+          path: ${{ runner.temp }}/sign
+
+      # The same checksums as the build job's summary.
+      - name: Show what is signed
+        run: (cd "$RUNNER_TEMP/sign" && sha256sum manifest.toml plugin.wasm)
+
+      - name: Sign the manifest
+        shell: bash
+        run: |
+          set +x
+          umask 077
+          keydir="$(mktemp -d)"
+          trap 'rm -rf -- "$keydir"' EXIT
+          if [ -z "$PLUGIN_SIGNING_KEY" ] || [ -z "$PLUGIN_SIGNING_PASSWORD" ]; then
+            echo "::error::The secrets PLUGIN_SIGNING_KEY and PLUGIN_SIGNING_PASSWORD of the environment plugin-signing must be set."
+            exit 1
+          fi
+          printf '%s\n' "$PLUGIN_SIGNING_KEY" > "$keydir/kontofux-plugins.key"
+          [ "$(stat -c %a "$keydir/kontofux-plugins.key")" = 600 ]
+          printf '%s\n' "$PLUGIN_SIGNING_PASSWORD" \
+            | minisign -S -s "$keydir/kontofux-plugins.key" \
+                -m "$RUNNER_TEMP/sign/manifest.toml" \
+                -x "$RUNNER_TEMP/sign/manifest.toml.minisig" \
+                -t "kontofux-plugin $ID $VERSION"
+        env:
+          PLUGIN_SIGNING_KEY: ${{ secrets.PLUGIN_SIGNING_KEY }}
+          PLUGIN_SIGNING_PASSWORD: ${{ secrets.PLUGIN_SIGNING_PASSWORD }}
+
+      # With the committed public key, which Kontofux has built in, and the
+      # trusted comment Kontofux requires.
+      - name: Check the signature
+        run: |
+          minisign -V -p keys/kontofux-plugins.pub \
+            -m "$RUNNER_TEMP/sign/manifest.toml" -x "$RUNNER_TEMP/sign/manifest.toml.minisig"
+          [ "$(sed -n 3p "$RUNNER_TEMP/sign/manifest.toml.minisig")" = "trusted comment: kontofux-plugin $ID $VERSION" ] || {
+            echo "::error::The signature's trusted comment is not kontofux-plugin $ID $VERSION"
+            exit 1
+          }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signature
+          path: ${{ runner.temp }}/sign/manifest.toml.minisig
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    name: Package
+    needs: [preflight, build, sign]
+    runs-on: ubuntu-latest
+    container: debian@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 # trixie
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      ID: ${{ needs.preflight.outputs.id }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: keys
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned
+          path: ${{ runner.temp }}/parts
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signature
+          path: ${{ runner.temp }}/parts
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: runner
+          path: ${{ runner.temp }}/bin
+
+      # `pack` checks the bundle as Kontofux reads it; `check` reads it
+      # back.
+      - name: Pack and check
+        run: |
+          chmod 0755 "$RUNNER_TEMP/bin/kontofux-plugin-dev"
+          mkdir -p "$RUNNER_TEMP/release"
+          bundle="$RUNNER_TEMP/release/$ID-$VERSION.kfxplugin"
+          "$RUNNER_TEMP/bin/kontofux-plugin-dev" pack "$RUNNER_TEMP/parts/manifest.toml" "$RUNNER_TEMP/parts/plugin.wasm" \
+            --public-key keys/kontofux-plugins.pub --signature "$RUNNER_TEMP/parts/manifest.toml.minisig" \
+            --output "$bundle"
+          "$RUNNER_TEMP/bin/kontofux-plugin-dev" check "$bundle"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundle
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 1
+
+  # On a GitHub-hosted runner and in this workflow itself; no secret, no
+  # container, and the only job that may write.
+  publish:
+    name: Draft release
+    needs: [preflight, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the draft release and upload its assets
+      id-token: write # Sigstore certificate of the attestations
+      attestations: write # store the attestations
+      artifact-metadata: write # artifact metadata of the attestations
+    env:
+      ID: ${{ needs.preflight.outputs.id }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: keys
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bundle
+          path: ${{ runner.temp }}/release
+
+      - name: Check the release files
+        run: |
+          actual="$(cd "$RUNNER_TEMP/release" && find . -mindepth 1 -printf '%P\n')"
+          [ "$actual" = "$ID-$VERSION.kfxplugin" ] || {
+            printf '::error::Unexpected release files:\n%s\n' "$actual"
+            exit 1
+          }
+          (cd "$RUNNER_TEMP/release" && sha256sum -- * > SHA256SUMS)
+          fingerprint="$(sed -n 2p keys/kontofux-plugins.pub | base64 -d | sha256sum | cut -d ' ' -f 1)"
+          {
+            echo "The $ID plugin $VERSION, signed with the Kontofux project's key"
+            echo "(fingerprint \`$fingerprint\`, which Kontofux trusts without asking)."
+            echo
+            echo "Install it in Kontofux with Preferences → Plugins → Install from File…"
+            echo "See $ID/README.md for what it does and what it needs."
+          } > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/release/SHA256SUMS"
+
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release/*
+
+      - name: Create the draft release
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/release/* \
+            --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "$ID $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+        env:
+          GH_TOKEN: ${{ github.token }}
